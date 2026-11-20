@@ -93,8 +93,49 @@ def tuya_factory(kind, device_id, ip, key, version):
     return device
 
 
-def tuya_scan(devices, seconds, networks=None):
-    """Find devices by UDP broadcast, then by probing ``networks`` for missing ones.
+def _probe_tuya_port(ip, port=6668, timeout=1.5):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            return ip if sock.connect_ex((ip, port)) == 0 else None
+    except OSError:
+        return None
+
+
+def _scan_tuya_ports(networks, exclude_ips=(), port=6668, timeout=1.5):
+    """Return host IPs in ``networks`` accepting TCP ``port`` connections."""
+    excluded = set(exclude_ips)
+    targets = [str(host) for net in networks
+               for host in ipaddress.ip_network(net, strict=False).hosts()
+               if str(host) not in excluded]
+    if not targets:
+        return []
+    with ThreadPoolExecutor(max_workers=min(32, len(targets))) as pool:
+        return [ip for ip in pool.map(lambda addr: _probe_tuya_port(addr, port, timeout), targets) if ip]
+
+
+def _identify_device_at(device, ip, factory=tuya_factory):
+    """Return the matching Tuya protocol version if ``device`` authenticates at ``ip``."""
+    versions = [device.version]
+    for candidate in (3.5, 3.4, 3.3):
+        if candidate not in versions:
+            versions.append(candidate)
+    for index, version in enumerate(versions):
+        try:
+            conn = factory(device.kind, device.id, ip, device.key, version)
+            result = conn.status()
+        except Exception:
+            return None
+        if isinstance(result, dict) and "Error" not in result:
+            return version
+        # Only retry other protocol versions on key/version mismatch (914).
+        if index == 0 and (not isinstance(result, dict) or str(result.get("Err")) != "914"):
+            return None
+    return None
+
+
+def tuya_scan(devices, seconds, networks=None, factory=tuya_factory, port_scanner=_scan_tuya_ports):
+    """Find devices by UDP broadcast, then by probing TCP 6668 for missing ones.
 
     Returns ``{id: {"ip": ..., "version": ...}}``.
     """
@@ -106,8 +147,28 @@ def tuya_scan(devices, seconds, networks=None):
     found = scanner.devices(verbose=False, scantime=seconds, color=False, poll=False,
                             byID=True, wantids=[d.id for d in devices], tuyadevices=known,
                             forcescan=networks or False, assume_yes=True) or {}
-    return {gw_id: {"ip": info.get("ip"), "version": info.get("version")}
-            for gw_id, info in found.items() if info.get("ip")}
+    results = {gw_id: {"ip": info.get("ip"), "version": info.get("version")}
+               for gw_id, info in found.items() if gw_id and info.get("ip")}
+    missing = [d for d in devices if d.id not in results]
+    if not missing or not networks:
+        return results
+
+    # Fallback for networks (e.g. phone hotspots) where tinytuya's scanner leaves
+    # devices unidentified or drops broadcasts.
+    used_ips = {info["ip"] for info in results.values()}
+    unidentified = [info["ip"] for gw_id, info in found.items()
+                    if not gw_id and info.get("ip") and info["ip"] not in used_ips]
+    scanned = [ip for ip in port_scanner(networks, exclude_ips=used_ips) if ip not in unidentified]
+    for ip in [*unidentified, *scanned]:
+        for index, device in enumerate(missing):
+            version = _identify_device_at(device, ip, factory)
+            if version is not None:
+                results[device.id] = {"ip": ip, "version": version}
+                missing.pop(index)
+                break
+        if not missing:
+            break
+    return results
 
 
 
@@ -198,6 +259,7 @@ class SmartHome:
     def __init__(self, path, factory=tuya_factory, scanner=tuya_scan, notify=print,
                  scan_seconds=8, rescan_interval=30):
         self.path = Path(path)
+        self.factory = factory
         self.notify = notify
         self.scanner = scanner
         self.scan_seconds = scan_seconds
@@ -209,12 +271,18 @@ class SmartHome:
         self.pending = 0
         self.lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="smart-devices")
+        self.reload()
+
+    def reload(self):
+        self.devices = []
+        self.raw = None
+        self.networks = []
         if self.path.exists():
             self.raw = json.loads(self.path.read_text(encoding="utf-8"))
             entries = self.raw.get("devices") if isinstance(self.raw, dict) else self.raw
             if not isinstance(entries, list):
                 raise ValueError("Expected a list of devices or {\"devices\": [...]}")
-            self.devices = [SmartDevice(entry, factory) for entry in entries]
+            self.devices = [SmartDevice(entry, self.factory) for entry in entries]
             if len({d.name for d in self.devices}) != len(self.devices):
                 raise ValueError("Device names must be unique")
             # Optional: subnets to probe when broadcasts are blocked, e.g. ["192.168.1.0/24"].
@@ -230,6 +298,24 @@ class SmartHome:
     def bindings(self):
         return {letter: device.label(action)
                 for device in self.devices for letter, action in device.bindings.items()}
+
+    def set_binding(self, letter, action_label=None):
+        """Persist a letter binding for a smart device (or clear it if unassigned)."""
+        letter = str(letter).upper()
+        changed = False
+        for device in self.devices:
+            if letter in device.bindings:
+                del device.bindings[letter]
+                changed = True
+            if action_label:
+                for action in ACTIONS[device.kind]:
+                    if device.label(action) == action_label:
+                        device.bindings[letter] = action
+                        changed = True
+                        break
+        if changed:
+            self._save()
+        return changed
 
     def summary(self):
         if not self.devices:
@@ -308,6 +394,8 @@ class SmartHome:
             device = by_id.get(entry.get("id") or entry.get("device_id"))
             if device is not None:
                 entry["ip"], entry["version"] = device.ip, device.version
+                if device.bindings or "bindings" in entry:
+                    entry["bindings"] = dict(device.bindings)
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(self.raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.chmod(0o600)  # The file contains local keys.

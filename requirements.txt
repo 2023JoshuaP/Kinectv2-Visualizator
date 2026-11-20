@@ -14,3 +14,5 @@ mediapipe>=0.10,<0.11
 
 # Control local de dispositivos IoT (enchufes y focos Tuya / Smart Life)
 tinytuya>=1.13,<2
+tuya-device-sharing-sdk>=0.2.15
+qrcode[pil]>=7.4

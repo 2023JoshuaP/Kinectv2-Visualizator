@@ -144,6 +144,52 @@ class SmartDeviceTests(unittest.TestCase):
             home.shutdown()
             self.assertIn("Unable to Connect", messages[0])
 
+    def test_tuya_scan_maps_missing_devices_via_tcp_fallback(self):
+        import sys
+        import types
+        from smart_devices import tuya_scan
+
+        fake_scanner = types.SimpleNamespace(
+            devices=lambda **kwargs: {"": {"ip": "10.232.1.207", "version": 0.0}}
+        )
+        fake_tinytuya = types.SimpleNamespace(scanner=fake_scanner)
+        prev_tinytuya = sys.modules.get("tinytuya")
+        prev_scanner = sys.modules.get("tinytuya.scanner")
+        sys.modules["tinytuya"] = fake_tinytuya
+        sys.modules["tinytuya.scanner"] = fake_scanner
+        try:
+            dev = SmartDevice({"name": "Plug", "type": "plug", "id": "abc", "key": "k", "ip": "auto"})
+
+            def fake_factory(kind, device_id, ip, key, version):
+                if ip == "10.232.1.207" and device_id == "abc":
+                    return FakeTuya(kind, device_id, "192.168.1.20", key, version)
+                return FakeTuya(kind, device_id, "10.0.0.99", key, version)
+
+            found = tuya_scan(
+                [dev], 1, networks=["10.232.1.0/24"],
+                factory=fake_factory,
+                port_scanner=lambda networks, exclude_ips=(): ["10.232.1.207", "10.232.1.1"],
+            )
+            self.assertEqual(found, {"abc": {"ip": "10.232.1.207", "version": 3.5}})
+        finally:
+            if prev_tinytuya is None:
+                sys.modules.pop("tinytuya", None)
+            else:
+                sys.modules["tinytuya"] = prev_tinytuya
+            if prev_scanner is None:
+                sys.modules.pop("tinytuya.scanner", None)
+            else:
+                sys.modules["tinytuya.scanner"] = prev_scanner
+
+    def test_set_binding_persists_device_actions_to_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_config(directory, "192.168.1.20")
+            home = SmartHome(path, factory=FakeTuya)
+            self.assertTrue(home.set_binding("l", "Bulb: toggle"))
+            self.assertTrue(home.set_binding("p", None))
+            reloaded = SmartHome(path, factory=FakeTuya)
+            self.assertEqual(reloaded.bindings(), {"L": "Bulb: toggle"})
+
 
 if __name__ == "__main__":
     unittest.main()

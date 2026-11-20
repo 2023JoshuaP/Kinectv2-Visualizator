@@ -21,6 +21,8 @@ from gestures import GestureThread
 from sign_commands import Templates, ActivationGate, ActionRegistry
 from alphabet_model import AlphabetModel
 from smart_devices import SmartHome
+from tuya_qr import merge_into_config
+from tuya_qr_dialog import TuyaQrDialog
 
 # Local keys stay outside Git; override with KINECT_SMART_DEVICES=/path/file.json.
 SMART_DEVICES_FILE = Path(os.environ.get(
@@ -291,12 +293,15 @@ class MainWindow(QMainWindow):
         self.capabilities.setReadOnly(True)
         self.tabs.addTab(self.capabilities, "Capabilities")
         commands = QWidget()
-        command_layout = QVBoxLayout(commands)
-        command_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        description = QLabel("Choose LSP or ASL and start recognition. Base models recognize static letters; "
-                             "personal samples are optional. Check the live result before enabling actions.")
-        description.setWordWrap(True)
-        command_layout.addWidget(description)
+        self.sign_split_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, commands)
+        self.sign_split_layout.setContentsMargins(8, 8, 8, 8)
+        self.sign_split_layout.setSpacing(16)
+
+        vision_panel = QWidget()
+        vision_layout = QVBoxLayout(vision_panel)
+        vision_layout.setContentsMargins(0, 0, 0, 0)
+        vision_layout.setSpacing(10)
+
         self.alphabet = QComboBox()
         for language in ("LSP", "ASL", "LSE"):
             self.alphabet.addItem(language, f"{language} — personal samples")
@@ -313,47 +318,73 @@ class MainWindow(QMainWindow):
         self.record_sample.clicked.connect(self.record_pose)
         self.enable_actions = QCheckBox("Enable actions (off by default)")
         self.enable_actions.toggled.connect(lambda _: self.reset_commands())
+        self.enable_actions.toggled.connect(self.update_actions_badge)
         self.alphabet.currentTextChanged.connect(lambda _: self.reset_commands())
         self.require_distance = QCheckBox("Require wrist distance 0.5–2.5 m")
         self.require_distance.toggled.connect(lambda _: self.reset_commands())
-        self.command_status = QLabel(self.template_error or "No command recognized")
+
+        live_card = QGroupBox()
+        live_card.setStyleSheet(
+            "QGroupBox { background: #161b23; border: 1px solid #2d3748; border-radius: 10px; padding: 10px; }"
+            "QLabel { color: #e2e8f0; }"
+        )
+        live_layout = QHBoxLayout(live_card)
+        live_layout.setSpacing(16)
         self.recognized_letter = QLabel("—")
         self.recognized_letter.setAccessibleName("Recognized letter")
         self.recognized_letter.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.recognized_letter.setMinimumWidth(72)
         letter_font = self.recognized_letter.font()
         letter_font.setPointSize(36)
         letter_font.setBold(True)
         self.recognized_letter.setFont(letter_font)
+        self.recognized_letter.setStyleSheet("color: #f8fafc;")
+        live_layout.addWidget(self.recognized_letter)
+
+        live_info = QVBoxLayout()
+        live_info.setSpacing(4)
         letter_caption = QLabel("Recognized letter · live result")
-        letter_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        command_layout.addWidget(letter_caption)
-        command_layout.addWidget(self.recognized_letter)
+        letter_caption.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.recognized_target = QLabel("Target: —")
+        self.recognized_target.setAccessibleName("Recognized target")
+        self.recognized_target.setStyleSheet("color: #94a3b8; font-weight: 600;")
+        self.command_status = QLabel(self.template_error or "No command recognized")
+        self.command_status.setWordWrap(True)
+        self.command_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.command_status.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        live_info.addWidget(letter_caption)
+        live_info.addWidget(self.recognized_target)
+        live_info.addWidget(self.command_status)
+        live_layout.addLayout(live_info, 1)
+        vision_layout.addWidget(live_card)
+
         self.letter_expiry = QTimer(self)
         self.letter_expiry.setInterval(250)
         self.letter_expiry.timeout.connect(self.expire_recognized_letter)
         self.letter_expiry.start()
         self.sign_preview = ImageView()
-        self.sign_preview.setText("1. Select Start recognition above\n2. Show one hand to the camera")
-        self.sign_preview.setMinimumSize(240, 180)
-        preview_scroll = QScrollArea()
-        preview_scroll.setWidgetResizable(True)
-        preview_scroll.setWidget(self.sign_preview)
-        preview_scroll.setMinimumHeight(220)
-        command_layout.addWidget(preview_scroll, 1)
-        self.steps_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        self.steps_layout.setSpacing(16)
+        self.sign_preview.setText("1. Click Start recognition above\n2. Show one clear hand to the camera")
+        self.sign_preview.setMinimumSize(320, 260)
+        vision_layout.addWidget(self.sign_preview, 1)
+
+        controls_panel = QWidget()
+        command_layout = QVBoxLayout(controls_panel)
+        command_layout.setContentsMargins(0, 0, 4, 0)
+        command_layout.setSpacing(12)
+        self.steps_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self.steps_layout.setSpacing(10)
         command_layout.addLayout(self.steps_layout)
         groups = []
-        for title in ("1. Choose an alphabet", "2. Personalize (optional)", "3. Try the action"):
+        for title in ("1. Alphabet & letter", "2. Personalize (optional)", "3. Action & activation"):
             group = QGroupBox(title)
             box = QVBoxLayout(group)
             box.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
             box.setSpacing(8)
-            self.steps_layout.addWidget(group, 1)
+            self.steps_layout.addWidget(group)
             groups.append(box)
         for label, widget, box in (("Alphabet profile", self.alphabet, groups[0]),
                                    ("Letter", self.letter, groups[0]),
-                                   ("Action for this session", self.action_choice, groups[2])):
+                                   ("Assigned action (smart devices auto-save)", self.action_choice, groups[2])):
             caption = QLabel(label)
             caption.setBuddy(widget)
             widget.setAccessibleName(label)
@@ -363,7 +394,7 @@ class MainWindow(QMainWindow):
         self.sample_status.setWordWrap(True)
         groups[1].addWidget(self.sample_status)
         groups[1].addWidget(self.record_sample)
-        tip = QLabel("To personalize a letter, record at least 3 samples with the same hand.")
+        tip = QLabel("Record at least 3 samples with the same hand to override the base model.")
         tip.setWordWrap(True)
         groups[1].addWidget(tip)
         self.add_application = QPushButton("Choose another application…")
@@ -374,18 +405,22 @@ class MainWindow(QMainWindow):
         groups[2].addWidget(self.bindings_status)
         self.update_bindings_status()
         groups[2].addWidget(self.enable_actions)
-        tip = QLabel("Hold for 0.8 s. Release your pose before the next action.")
+        tip = QLabel("Hold pose 0.8 s to trigger; release 0.5 s before next command.")
         tip.setWordWrap(True)
         groups[2].addWidget(tip)
-        for box in groups:
-            box.addStretch()
         command_layout.addWidget(self.build_smart_devices_panel())
         self.model_status = QLabel()
         self.model_status.setWordWrap(True)
+        self.model_status.setStyleSheet("color: #64748b; font-size: 11px;")
         command_layout.addWidget(self.model_status)
-        self.command_status.setWordWrap(True)
-        self.command_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        command_layout.addWidget(self.command_status)
+        command_layout.addStretch()
+
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setWidget(controls_panel)
+        controls_scroll.setMinimumWidth(340)
+        self.sign_split_layout.addWidget(vision_panel, 3)
+        self.sign_split_layout.addWidget(controls_scroll, 2)
         self.letter.currentTextChanged.connect(self.update_sample_status)
         self.alphabet.currentTextChanged.connect(self.update_sample_status)
         self.update_sample_status()
@@ -416,31 +451,39 @@ class MainWindow(QMainWindow):
         advanced_scroll.setWidgetResizable(True)
         advanced_scroll.setWidget(advanced)
         self.workspace = QTabWidget()
-        sign_scroll = QScrollArea()
-        sign_scroll.setWidgetResizable(True)
-        sign_scroll.setWidget(commands)
-        self.workspace.addTab(sign_scroll, "Recognize signs")
+        self.workspace.addTab(commands, "Recognize signs")
         self.workspace.addTab(advanced_scroll, "Advanced sensor tools")
         layout = QVBoxLayout()
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(16)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(10)
         title = QLabel("Recognize signs and run actions")
         font = title.font()
-        font.setPointSizeF(font.pointSizeF() * 1.4)
+        font.setPointSizeF(font.pointSizeF() * 1.25)
         font.setBold(True)
         title.setFont(font)
-        title.setWordWrap(True)
-        layout.addWidget(title)
-        toolbar = QHBoxLayout()
         controls.removeWidget(self.start_button)
         controls.removeWidget(self.stop_button)
         self.start_button.setText("Start recognition")
         self.stop_button.setText("Stop")
-        self.start_button.setMinimumHeight(40)
-        self.stop_button.setMinimumHeight(40)
+        self.start_button.setMinimumHeight(36)
+        self.stop_button.setMinimumHeight(36)
+        self.start_button.setStyleSheet(
+            "QPushButton { background: #2563eb; color: #ffffff; font-weight: 600; "
+            "padding: 6px 14px; border-radius: 6px; }"
+            "QPushButton:disabled { background: #94a3b8; }"
+        )
+        self.stop_button.setStyleSheet(
+            "QPushButton { padding: 6px 12px; border-radius: 6px; }"
+        )
+        self.actions_badge = QLabel()
+        self.update_actions_badge(self.enable_actions.isChecked())
+        toolbar.addWidget(title)
+        toolbar.addStretch()
+        toolbar.addWidget(self.actions_badge)
         toolbar.addWidget(self.start_button)
         toolbar.addWidget(self.stop_button)
-        toolbar.addStretch()
         layout.addLayout(toolbar)
         layout.addWidget(self.workspace)
         central = QWidget()
@@ -452,44 +495,138 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_capture)
         self.snapshot_button.clicked.connect(self.save_snapshot)
 
+    def update_actions_badge(self, enabled):
+        if enabled:
+            self.actions_badge.setText("Actions: LIVE")
+            self.actions_badge.setStyleSheet(
+                "background: #dcfce7; color: #166534; font-weight: 600; "
+                "padding: 4px 10px; border-radius: 10px;"
+            )
+        else:
+            self.actions_badge.setText("Actions: PAUSED (preview only)")
+            self.actions_badge.setStyleSheet(
+                "background: #fef3c7; color: #92400e; font-weight: 600; "
+                "padding: 4px 10px; border-radius: 10px;"
+            )
+
     def resizeEvent(self, event):
-        if hasattr(self, "steps_layout"):
-            self.steps_layout.setDirection(QBoxLayout.Direction.TopToBottom if self.width() < 760
-                                           else QBoxLayout.Direction.LeftToRight)
+        if hasattr(self, "sign_split_layout"):
+            self.sign_split_layout.setDirection(
+                QBoxLayout.Direction.TopToBottom if self.width() < 960
+                else QBoxLayout.Direction.LeftToRight
+            )
         super().resizeEvent(event)
 
     def build_smart_devices_panel(self):
-        panel = QGroupBox("Smart devices (Tuya / Smart Life, local network)")
+        panel = QGroupBox("Smart devices (Tuya / Smart Life)")
         layout = QVBoxLayout(panel)
+        layout.setSpacing(8)
         self.devices_summary = QLabel(self.smart_error or (
             self.smart_home.summary() if self.smart_home else ""))
         self.devices_summary.setWordWrap(True)
-        self.device_status = QLabel("Assign a device action to a letter above, or test it here.")
+        self.device_status = QLabel("Test a device here or assign it to a letter above.")
         self.device_status.setWordWrap(True)
         self.device_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.device_status.setStyleSheet("color: #475569; font-size: 12px;")
         self.device_message.connect(self.on_device_message)
-        buttons = QHBoxLayout()
-        devices = self.smart_home.devices if self.smart_home else []
-        for device in devices:
-            button = QPushButton(f"Toggle {device.name}")
-            button.clicked.connect(lambda _, d=device: self.device_status.setText(
-                self.smart_home.submit(d, "toggle")))
-            buttons.addWidget(button)
-        discover = QPushButton("Find devices on network")
-        discover.setToolTip("Listen for Tuya UDP broadcasts and update saved IP addresses")
-        discover.setEnabled(bool(devices))
-        discover.clicked.connect(lambda: self.device_status.setText(self.smart_home.discover()))
-        buttons.addWidget(discover)
-        buttons.addStretch()
+        self.smart_buttons_layout = QVBoxLayout()
+        self.smart_buttons_layout.setSpacing(6)
+        network_controls = QHBoxLayout()
+        network_controls.setSpacing(6)
+        self.discover_button = QPushButton("Find devices on network")
+        self.discover_button.setToolTip("Listen for Tuya UDP broadcasts and update saved IP addresses")
+        self.discover_button.clicked.connect(lambda: self.device_status.setText(self.smart_home.discover()))
+        network_controls.addWidget(self.discover_button)
+        sync_qr = QPushButton("Sync Tuya account (QR)")
+        sync_qr.setToolTip("Sign in to Smart Life with a QR code to fetch device IDs and local keys")
+        sync_qr.clicked.connect(self.sync_tuya_account)
+        network_controls.addWidget(sync_qr)
+        network_controls.addStretch()
+        self.rebuild_smart_device_buttons()
         layout.addWidget(self.devices_summary)
-        layout.addLayout(buttons)
+        layout.addLayout(self.smart_buttons_layout)
+        layout.addLayout(network_controls)
         layout.addWidget(self.device_status)
         return panel
+
+    def rebuild_smart_device_buttons(self):
+        while self.smart_buttons_layout.count():
+            item = self.smart_buttons_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        devices = self.smart_home.devices if self.smart_home else []
+        self.devices_summary.setVisible(bool(self.smart_error) or not devices)
+        for device in devices:
+            row = QGroupBox()
+            row.setStyleSheet(
+                "QGroupBox { border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; }"
+            )
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setSpacing(8)
+
+            dot = QLabel("●" if device.ip else "○")
+            dot.setStyleSheet(f"color: {'#16a34a' if device.ip else '#d97706'}; font-size: 14px;")
+            dot.setToolTip("IP assigned" if device.ip else "IP not discovered yet")
+            row_layout.addWidget(dot)
+
+            info = QVBoxLayout()
+            info.setSpacing(1)
+            ip_text = device.ip or "pending IP"
+            header = QLabel(f"<b>{device.name}</b> <span style='color:#64748b;'>({device.kind} · {ip_text})</span>")
+            header.setWordWrap(True)
+            bindings_text = " · ".join(
+                f"{letter} → {action}" for letter, action in sorted(device.bindings.items())
+            )
+            sub = QLabel(f"Signs: {bindings_text}" if bindings_text else "Signs: none assigned")
+            sub.setStyleSheet("color: #475569; font-size: 11px;")
+            sub.setWordWrap(True)
+            info.addWidget(header)
+            info.addWidget(sub)
+            row_layout.addLayout(info, 1)
+
+            button = QPushButton("Toggle")
+            button.setToolTip(f"Toggle {device.name}")
+            button.clicked.connect(lambda _, d=device: self.device_status.setText(
+                self.smart_home.submit(d, "toggle")))
+            row_layout.addWidget(button)
+            self.smart_buttons_layout.addWidget(row)
+        self.discover_button.setEnabled(bool(devices))
+
+    def sync_tuya_account(self):
+        dialog = TuyaQrDialog(self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        try:
+            merge_into_config(SMART_DEVICES_FILE, dialog.fetched_devices)
+            if self.smart_home is None:
+                self.smart_home = SmartHome(SMART_DEVICES_FILE, notify=self.device_message.emit)
+            else:
+                self.smart_home.reload()
+            self.smart_error = ""
+            handlers = self.smart_home.handlers()
+            self.actions.handlers.update(handlers)
+            for action in sorted(handlers):
+                if self.action_choice.findText(action) < 0:
+                    self.action_choice.addItem(action)
+            for letter, action in self.smart_home.bindings().items():
+                self.actions.bindings.setdefault(letter, action)
+            self.update_bindings_status()
+            self.rebuild_smart_device_buttons()
+            self.devices_summary.setText(self.smart_home.summary())
+            if self.smart_home.devices:
+                self.device_status.setText(self.smart_home.discover())
+            else:
+                self.device_status.setText("No devices with local keys were returned by Smart Life.")
+        except (OSError, ValueError, TypeError) as error:
+            self.device_status.setText(f"Could not save devices: {error}")
 
     def on_device_message(self, message):
         self.device_status.setText(message)
         if self.smart_home is not None:
             self.devices_summary.setText(self.smart_home.summary())
+            self.rebuild_smart_device_buttons()
 
     def update_sample_status(self):
         samples = (self.templates.data.get(self.alphabet.currentData(), {}).get(self.letter.currentText(), [])
@@ -708,21 +845,40 @@ class MainWindow(QMainWindow):
         else:
             self.gesture_status.setText("No hands detected")
 
+    def _update_recognized_display(self, letter=None):
+        if not hasattr(self, "recognized_letter"):
+            return
+        self.recognized_letter.setText(letter or "—")
+        if not letter:
+            self.recognized_target.setText("Target: —")
+            self.recognized_target.setStyleSheet("color: #94a3b8; font-weight: 600;")
+        else:
+            action = self.actions.bindings.get(letter)
+            self.recognized_target.setText(f"Target: {action or 'no action assigned'}")
+            color = "#38bdf8" if action else "#94a3b8"
+            self.recognized_target.setStyleSheet(f"color: {color}; font-weight: 600;")
+
     def reset_commands(self):
         self.command_gate = ActivationGate()
         self.gesture_overlay = None
-        if hasattr(self, "recognized_letter"):
-            self.recognized_letter.setText("—")
+        self._update_recognized_display(None)
 
     def expire_recognized_letter(self):
         if monotonic() - self.gesture_received_at > 0.5:
-            self.recognized_letter.setText("—")
+            self._update_recognized_display(None)
 
     def assign_action(self, action):
+        letter = self.letter.currentText()
         if action == "none":
-            self.actions.bindings.pop(self.letter.currentText(), None)
+            self.actions.bindings.pop(letter, None)
         else:
-            self.actions.bindings[self.letter.currentText()] = action
+            self.actions.bindings[letter] = action
+        if self.smart_home is not None:
+            try:
+                if self.smart_home.set_binding(letter, None if action == "none" else action):
+                    self.rebuild_smart_device_buttons()
+            except OSError as error:
+                self.device_status.setText(f"Could not save binding: {error}")
         self.reset_commands()
         self.update_bindings_status()
 
@@ -765,7 +921,7 @@ class MainWindow(QMainWindow):
     def process_commands(self, hands):
         letter = None
         source = "No match"
-        self.recognized_letter.setText("—")
+        self._update_recognized_display(None)
         try:
             if len(hands) == 1:
                 hand = hands[0]
@@ -782,7 +938,7 @@ class MainWindow(QMainWindow):
                             letter = prediction["letter"]
                             source = f"{self.alphabet.currentText()} base model"
             fired = self.command_gate.update(letter, monotonic())
-            self.recognized_letter.setText(letter or "—")
+            self._update_recognized_display(letter)
             self.command_status.setText(f"{source}: {letter or 'unknown — show one clear hand pose'}")
             if fired and self.enable_actions.isChecked():
                 self.command_status.setText(self.actions.execute(fired))

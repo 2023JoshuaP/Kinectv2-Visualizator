@@ -48,6 +48,21 @@ class DynamicGestureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hand_anchor({"landmarks": [(0.0, 0.0, 0.0)]})
 
+    def test_detects_depth_push_and_pull_when_wrist_depth_available(self):
+        detector = DynamicGestureDetector()
+        for t, z in ((0.0, 1.50), (0.1, 1.38), (0.2, 1.25)):
+            hand = make_hand(0.5, 0.5)
+            hand["wrist_depth_m"] = z
+            result = detector.update(hand, t)
+        self.assertEqual(result, "Push")
+
+        detector = DynamicGestureDetector()
+        for t, z in ((0.0, 1.20), (0.1, 1.32), (0.2, 1.45)):
+            hand = make_hand(0.5, 0.5)
+            hand["wrist_depth_m"] = z
+            result = detector.update(hand, t)
+        self.assertEqual(result, "Pull")
+
 
 if __name__ == "__main__":
     unittest.main()

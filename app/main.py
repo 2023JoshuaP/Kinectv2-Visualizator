@@ -415,7 +415,7 @@ class MainWindow(QMainWindow):
         dynamic_group = QGroupBox("4. Dynamic gestures (motion)")
         dynamic_box = QVBoxLayout(dynamic_group)
         dynamic_box.setSpacing(8)
-        self.enable_dynamic_gestures = QCheckBox("Detect hand swipes (↑ ↓ ← →)")
+        self.enable_dynamic_gestures = QCheckBox("Detect hand motion (↑ ↓ ← → ⊕ ⊖)")
         self.enable_dynamic_gestures.setChecked(True)
         self.enable_dynamic_gestures.toggled.connect(lambda _: self.dynamic_detector.reset())
         self.dynamic_gesture = QComboBox()

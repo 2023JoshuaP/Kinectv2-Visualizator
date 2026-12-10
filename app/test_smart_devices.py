@@ -186,9 +186,10 @@ class SmartDeviceTests(unittest.TestCase):
             path = write_config(directory, "192.168.1.20")
             home = SmartHome(path, factory=FakeTuya)
             self.assertTrue(home.set_binding("l", "Bulb: toggle"))
+            self.assertTrue(home.set_binding("swipe up", "Bulb: brighter"))
             self.assertTrue(home.set_binding("p", None))
             reloaded = SmartHome(path, factory=FakeTuya)
-            self.assertEqual(reloaded.bindings(), {"L": "Bulb: toggle"})
+            self.assertEqual(reloaded.bindings(), {"L": "Bulb: toggle", "Swipe Up": "Bulb: brighter"})
 
 
 if __name__ == "__main__":

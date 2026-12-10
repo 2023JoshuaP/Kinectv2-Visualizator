@@ -20,6 +20,7 @@ from capture import CaptureThread, available_pipelines, display_image
 from gestures import GestureThread
 from sign_commands import Templates, ActivationGate, ActionRegistry
 from alphabet_model import AlphabetModel
+from dynamic_gestures import DYNAMIC_GESTURES, GESTURE_SYMBOLS, DynamicGestureDetector
 from smart_devices import SmartHome
 from tuya_qr import merge_into_config
 from tuya_qr_dialog import TuyaQrDialog
@@ -109,6 +110,8 @@ class MainWindow(QMainWindow):
         self.gesture_overlay = None
         self.gesture_received_at = 0.0
         self.command_gate = ActivationGate()
+        self.dynamic_detector = DynamicGestureDetector()
+        self.dynamic_shown_until = 0.0
         handlers = {"browser": self.open_browser, "terminal": self.open_terminal}
         for name, candidates in APPLICATIONS.items():
             if name != "terminal" and any(shutil.which(candidate) for candidate in candidates):
@@ -408,6 +411,36 @@ class MainWindow(QMainWindow):
         tip = QLabel("Hold pose 0.8 s to trigger; release 0.5 s before next command.")
         tip.setWordWrap(True)
         groups[2].addWidget(tip)
+
+        dynamic_group = QGroupBox("4. Dynamic gestures (motion)")
+        dynamic_box = QVBoxLayout(dynamic_group)
+        dynamic_box.setSpacing(8)
+        self.enable_dynamic_gestures = QCheckBox("Detect hand swipes (↑ ↓ ← →)")
+        self.enable_dynamic_gestures.setChecked(True)
+        self.enable_dynamic_gestures.toggled.connect(lambda _: self.dynamic_detector.reset())
+        self.dynamic_gesture = QComboBox()
+        self.dynamic_gesture.addItems(DYNAMIC_GESTURES)
+        self.dynamic_action_choice = QComboBox()
+        self.dynamic_action_choice.addItems(("none", *self.actions.handlers))
+        self.dynamic_action_choice.setCurrentText(
+            self.actions.bindings.get(self.dynamic_gesture.currentText(), "none"))
+        self.dynamic_gesture.currentTextChanged.connect(
+            lambda gesture: self.dynamic_action_choice.setCurrentText(
+                self.actions.bindings.get(gesture, "none")))
+        self.dynamic_action_choice.currentTextChanged.connect(
+            lambda action: self.assign_trigger_action(self.dynamic_gesture.currentText(), action))
+        dynamic_box.addWidget(self.enable_dynamic_gestures)
+        for label, widget in (("Motion gesture", self.dynamic_gesture),
+                              ("Assigned action (auto-saved)", self.dynamic_action_choice)):
+            caption = QLabel(label)
+            caption.setBuddy(widget)
+            dynamic_box.addWidget(caption)
+            dynamic_box.addWidget(widget)
+        dynamic_tip = QLabel("Move one hand quickly (up, down, left, or right) to trigger.")
+        dynamic_tip.setWordWrap(True)
+        dynamic_box.addWidget(dynamic_tip)
+        self.steps_layout.addWidget(dynamic_group)
+
         command_layout.addWidget(self.build_smart_devices_panel())
         self.model_status = QLabel()
         self.model_status.setWordWrap(True)
@@ -608,8 +641,9 @@ class MainWindow(QMainWindow):
             handlers = self.smart_home.handlers()
             self.actions.handlers.update(handlers)
             for action in sorted(handlers):
-                if self.action_choice.findText(action) < 0:
-                    self.action_choice.addItem(action)
+                for combo in (self.action_choice, self.dynamic_action_choice):
+                    if combo.findText(action) < 0:
+                        combo.addItem(action)
             for letter, action in self.smart_home.bindings().items():
                 self.actions.bindings.setdefault(letter, action)
             self.update_bindings_status()
@@ -845,37 +879,42 @@ class MainWindow(QMainWindow):
         else:
             self.gesture_status.setText("No hands detected")
 
-    def _update_recognized_display(self, letter=None):
+    def _update_recognized_display(self, trigger=None):
         if not hasattr(self, "recognized_letter"):
             return
-        self.recognized_letter.setText(letter or "—")
-        if not letter:
+        self.recognized_letter.setText(GESTURE_SYMBOLS.get(trigger, trigger) if trigger else "—")
+        if not trigger:
             self.recognized_target.setText("Target: —")
             self.recognized_target.setStyleSheet("color: #94a3b8; font-weight: 600;")
         else:
-            action = self.actions.bindings.get(letter)
+            action = self.actions.bindings.get(trigger)
             self.recognized_target.setText(f"Target: {action or 'no action assigned'}")
             color = "#38bdf8" if action else "#94a3b8"
             self.recognized_target.setStyleSheet(f"color: {color}; font-weight: 600;")
 
     def reset_commands(self):
         self.command_gate = ActivationGate()
+        self.dynamic_detector.reset()
+        self.dynamic_shown_until = 0.0
         self.gesture_overlay = None
         self._update_recognized_display(None)
 
     def expire_recognized_letter(self):
-        if monotonic() - self.gesture_received_at > 0.5:
+        now = monotonic()
+        if now - self.gesture_received_at > 0.5 and now >= self.dynamic_shown_until:
             self._update_recognized_display(None)
 
     def assign_action(self, action):
-        letter = self.letter.currentText()
+        self.assign_trigger_action(self.letter.currentText(), action)
+
+    def assign_trigger_action(self, trigger, action):
         if action == "none":
-            self.actions.bindings.pop(letter, None)
+            self.actions.bindings.pop(trigger, None)
         else:
-            self.actions.bindings[letter] = action
+            self.actions.bindings[trigger] = action
         if self.smart_home is not None:
             try:
-                if self.smart_home.set_binding(letter, None if action == "none" else action):
+                if self.smart_home.set_binding(trigger, None if action == "none" else action):
                     self.rebuild_smart_device_buttons()
             except OSError as error:
                 self.device_status.setText(f"Could not save binding: {error}")
@@ -898,8 +937,9 @@ class MainWindow(QMainWindow):
         self.enable_actions.setChecked(False)
         action = f"app: {path}"
         self.actions.handlers[action] = lambda: self.launch_application((path,))
-        if self.action_choice.findText(action) < 0:
-            self.action_choice.addItem(action)
+        for combo in (self.action_choice, self.dynamic_action_choice):
+            if combo.findText(action) < 0:
+                combo.addItem(action)
         self.action_choice.setCurrentText(action)
         self.command_status.setText(f"Assigned {self.letter.currentText()} → {path}")
 
@@ -919,27 +959,47 @@ class MainWindow(QMainWindow):
             self.command_status.setText(str(error))
 
     def process_commands(self, hands):
+        now = monotonic()
         letter = None
         source = "No match"
-        self._update_recognized_display(None)
+        if now >= self.dynamic_shown_until:
+            self._update_recognized_display(None)
         try:
+            in_range_hand = None
             if len(hands) == 1:
                 hand = hands[0]
                 if (not self.require_distance.isChecked() or
                         0.5 <= hand.get("wrist_depth_m", -1) <= 2.5):
-                    if self.templates is not None:
-                        letter = self.templates.recognize(self.alphabet.currentData(), hand)
-                    if letter:
-                        source = "Personal sample"
-                    else:
-                        model = self.base_models.get(self.alphabet.currentText())
-                        if model is not None:
-                            prediction = model.recognize(hand)
-                            letter = prediction["letter"]
-                            source = f"{self.alphabet.currentText()} base model"
-            fired = self.command_gate.update(letter, monotonic())
-            self._update_recognized_display(letter)
-            self.command_status.setText(f"{source}: {letter or 'unknown — show one clear hand pose'}")
+                    in_range_hand = hand
+
+            if self.enable_dynamic_gestures.isChecked():
+                dynamic = self.dynamic_detector.update(in_range_hand, now)
+                if dynamic is not None:
+                    self.command_gate = ActivationGate()
+                    self.dynamic_shown_until = now + 0.8
+                    self._update_recognized_display(dynamic)
+                    self.command_status.setText(f"Dynamic gesture: {dynamic}")
+                    if self.enable_actions.isChecked():
+                        self.command_status.setText(self.actions.execute(dynamic))
+                    return
+            else:
+                self.dynamic_detector.reset()
+
+            if in_range_hand is not None:
+                if self.templates is not None:
+                    letter = self.templates.recognize(self.alphabet.currentData(), in_range_hand)
+                if letter:
+                    source = "Personal sample"
+                else:
+                    model = self.base_models.get(self.alphabet.currentText())
+                    if model is not None:
+                        prediction = model.recognize(in_range_hand)
+                        letter = prediction["letter"]
+                        source = f"{self.alphabet.currentText()} base model"
+            fired = self.command_gate.update(letter, now)
+            if now >= self.dynamic_shown_until:
+                self._update_recognized_display(letter)
+                self.command_status.setText(f"{source}: {letter or 'unknown — show one clear hand pose'}")
             if fired and self.enable_actions.isChecked():
                 self.command_status.setText(self.actions.execute(fired))
         except (ValueError, OSError, KeyError, TypeError) as error:

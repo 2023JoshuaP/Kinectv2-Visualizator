@@ -18,6 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from dynamic_gestures import DYNAMIC_GESTURES
+
 ACTIONS = {
     "plug": ("toggle", "on", "off"),
     "bulb": ("toggle", "on", "off", "brighter", "dimmer", "next colour", "white"),
@@ -28,6 +30,15 @@ COLOURS = (("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255)),
            ("yellow", (255, 200, 0)), ("purple", (160, 0, 255)), ("cyan", (0, 255, 255)))
 NETWORK_ERRORS = {"901", "902", "905"}
 LETTERS = set("ABCDEFGHIJKLMNÑOPQRSTUVWXYZ")
+DYNAMIC_BY_LOWER = {name.lower(): name for name in DYNAMIC_GESTURES}
+
+
+def normalize_trigger(trigger):
+    raw = str(trigger).strip()
+    upper = raw.upper()
+    if upper in LETTERS:
+        return upper
+    return DYNAMIC_BY_LOWER.get(raw.lower(), raw)
 INSTALL_HINT = ("tinytuya is not installed. Run: pip install -r requirements.txt "
                 "(or micromamba env update -n kinectv2-dev -f environment.yml)")
 
@@ -191,11 +202,12 @@ class SmartDevice:
         self.ip = "" if str(ip).lower() == "auto" else str(ip)
         self.version = float(config.get("version") or 3.5)
         self.bindings = {}
-        for letter, action in (config.get("bindings") or {}).items():
-            letter = str(letter).upper()
-            if letter not in LETTERS or action not in ACTIONS[kind]:
-                raise ValueError(f"{self.name}: invalid binding {letter!r} → {action!r}")
-            self.bindings[letter] = action
+        valid_triggers = LETTERS | set(DYNAMIC_GESTURES)
+        for trigger, action in (config.get("bindings") or {}).items():
+            trigger = normalize_trigger(trigger)
+            if trigger not in valid_triggers or action not in ACTIONS[kind]:
+                raise ValueError(f"{self.name}: invalid binding {trigger!r} → {action!r}")
+            self.bindings[trigger] = action
         self.factory = factory
         self.device = None
         self.colour_index = -1
@@ -299,18 +311,18 @@ class SmartHome:
         return {letter: device.label(action)
                 for device in self.devices for letter, action in device.bindings.items()}
 
-    def set_binding(self, letter, action_label=None):
-        """Persist a letter binding for a smart device (or clear it if unassigned)."""
-        letter = str(letter).upper()
+    def set_binding(self, trigger, action_label=None):
+        """Persist a letter or dynamic-gesture binding for a smart device."""
+        trigger = normalize_trigger(trigger)
         changed = False
         for device in self.devices:
-            if letter in device.bindings:
-                del device.bindings[letter]
+            if trigger in device.bindings:
+                del device.bindings[trigger]
                 changed = True
             if action_label:
                 for action in ACTIONS[device.kind]:
                     if device.label(action) == action_label:
-                        device.bindings[letter] = action
+                        device.bindings[trigger] = action
                         changed = True
                         break
         if changed:
